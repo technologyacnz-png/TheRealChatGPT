@@ -14,15 +14,22 @@ import ChatView from "./components/ChatView";
 import BuildIDE from "./components/BuildIDE";
 import SettingsModal from "./components/SettingsModal";
 import Logo from "./components/Logo";
-import { ApiError, fetchModels, streamChat, webFallbackSearch } from "./lib/groq";
-import type { ChatMessage } from "./lib/groq";
-import { langFromPath, parseCodeFiles } from "./lib/files";
+import {
+  ApiError,
+  fetchModels,
+  searchGuidance,
+  streamChat,
+  webFallbackSearch,
+} from "./lib/groq";
+import type { ChatMessage, ContentPart, ErrorKind } from "./lib/groq";
+import { langFromPath, parseCodeFiles, stripCodeFences } from "./lib/files";
 import {
   AUTO_MODEL,
   KEYS,
   PINNED_MODELS,
   buildSystemPrompt,
   chatSystemPrompt,
+  estimateTokens,
   isCompound,
   liveSearchPrompt,
   load,
@@ -33,7 +40,7 @@ import {
 } from "./lib/store";
 import type {
   Chat,
-  ErrorKind,
+  ImageRef,
   Mode,
   ModelInfo,
   ModelOption,
@@ -41,12 +48,13 @@ import type {
   Settings,
   Source,
   VFile,
+  Version,
 } from "./lib/store";
 
 const CHAT_SUGGESTIONS = [
   "Search the web for today's top AI news",
+  "What are the latest Claude and GPT model releases?",
   "Explain how Groq's LPU inference works",
-  "Write a haiku about the speed of light",
   "Plan a 3-day trip to Tokyo on a budget",
 ];
 
@@ -54,13 +62,11 @@ const BUILD_SUGGESTIONS = [
   "Build a pomodoro timer with session stats",
   "Make a landing page for a specialty coffee roastery",
   "Create a playable snake game with high-score tracking",
-  "Build a markdown notes app with live preview",
+  "Build a React todo app in TSX with dark mode",
 ];
 
-interface ModelsCache {
-  at: number;
-  data: ModelInfo[];
-}
+const cloneFiles = (f: Record<string, VFile>) =>
+  JSON.parse(JSON.stringify(f)) as Record<string, VFile>;
 
 export default function App() {
   /* ---------------- state ---------------- */
@@ -72,11 +78,11 @@ export default function App() {
     load(KEYS.settings, { apiKey: "", model: "auto" })
   );
   const [models, setModels] = useState<ModelInfo[]>(() => {
-    const c = load<ModelsCache>(KEYS.models, { at: 0, data: [] });
+    const c = load<{ at: number; data: ModelInfo[] }>(KEYS.models, { at: 0, data: [] });
     return c.data || [];
   });
   const [modelsAt, setModelsAt] = useState<number | null>(() => {
-    const c = load<ModelsCache>(KEYS.models, { at: 0, data: [] });
+    const c = load<{ at: number; data: ModelInfo[] }>(KEYS.models, { at: 0, data: [] });
     return c.at || null;
   });
   const [modelsLoading, setModelsLoading] = useState(false);
@@ -182,15 +188,28 @@ export default function App() {
       mode: m,
       messages: [],
       files: {},
+      versions: [],
+      activeVersion: null,
     };
   }, []);
 
   /* ---------------- streaming core ---------------- */
   const runAssistant = useCallback(
-    async (chatId: string, chatMode: Mode, fullHistory: ChatMessage[]) => {
+    async (
+      chatId: string,
+      chatMode: Mode,
+      history: ChatMessage[],
+      images?: ImageRef[]
+    ) => {
       const apiKey = settings.apiKey;
       if (!apiKey) return;
-      const model = resolveModel(settings.model, models);
+
+      const hasImages = !!images?.length;
+      const model = resolveModel(settings.model, models, {
+        searchOn: searchOn && !hasImages,
+        hasImages,
+      });
+
       const asstId = uid();
       patchChat(chatId, (c) => ({
         ...c,
@@ -204,6 +223,7 @@ export default function App() {
 
       const abort = new AbortController();
       abortRef.current = abort;
+      const t0 = performance.now();
       let content = "";
       let sources: Source[] | undefined;
       let searched = false;
@@ -239,13 +259,27 @@ export default function App() {
             content: chatMode === "build" ? buildSystemPrompt() : chatSystemPrompt(),
           },
         ];
-        if (searchOn) {
+
+        if (hasImages) {
+          sys.push({
+            role: "system",
+            content:
+              "The user attached one or more images. Analyze them carefully and refer to specific details you can see.",
+          });
+        } else if (searchOn) {
           if (isCompound(model)) {
             searched = true; // native Groq web search runs server-side
+            sys.push({
+              role: "system",
+              content:
+                searchGuidance() +
+                " Use your web search tool for any question about recent events, news, releases, versions, prices, scores or anything time-sensitive.",
+            });
           } else {
-            const query =
-              [...fullHistory].reverse().find((m) => m.role === "user")?.content || "";
-            const hits = await webFallbackSearch(query.slice(0, 300));
+            const lastUser =
+              [...history].reverse().find((m) => m.role === "user")?.content || "";
+            const query = typeof lastUser === "string" ? lastUser.slice(0, 300) : "";
+            const hits = await webFallbackSearch(query);
             if (hits.length) {
               searched = true;
               sources = hits;
@@ -254,82 +288,110 @@ export default function App() {
           }
         }
 
-        // On "request too large" failures, retry with a shorter history.
-        const attempts = [24, 8, 2];
-        let lastErr: unknown = null;
-        for (const n of attempts) {
-          const hist = fullHistory.slice(-n);
-          content = "";
-          searched = isCompound(model) && searchOn;
-          try {
-            await streamChat({
-              apiKey,
-              model,
-              messages: [...sys, ...hist],
-              signal: abort.signal,
-              onDelta: (t) => {
-                content += t;
-                const snap = content;
-                patchMsg(chatId, asstId, (m) => ({ ...m, content: snap }));
-                if (chatMode === "build" && !parseTimer) {
-                  parseTimer = setTimeout(() => {
-                    parseTimer = null;
-                    applyFiles();
-                  }, 160);
-                }
-              },
-              onSources: (s) => {
-                sources = s;
-                searched = true;
-              },
-            });
-            lastErr = null;
-            break;
-          } catch (e) {
-            lastErr = e;
-            if (abort.signal.aborted) throw e;
-            const tooBig =
-              e instanceof ApiError &&
-              (e.status === 413 || /too large|token/i.test(e.message));
-            if (tooBig && n > attempts[attempts.length - 1]) {
-              toast("Request too large — retrying with a shorter history");
-              continue;
+        await streamChat({
+          apiKey,
+          model,
+          messages: [...sys, ...history],
+          signal: abort.signal,
+          onDelta: (t) => {
+            content += t;
+            const snap = content;
+            patchMsg(chatId, asstId, (m) => ({ ...m, content: snap }));
+            if (chatMode === "build" && !parseTimer) {
+              parseTimer = setTimeout(() => {
+                parseTimer = null;
+                applyFiles();
+              }, 160);
             }
-            throw e;
-          }
-        }
-        if (lastErr) throw lastErr;
+          },
+          onSources: (s) => {
+            sources = s;
+            searched = true;
+          },
+        });
 
         if (chatMode === "build") applyFiles();
+
+        const secs = (performance.now() - t0) / 1000;
+        const display =
+          chatMode === "build"
+            ? stripCodeFences(content) ||
+              (written.size
+                ? ""
+                : "I couldn't produce the files — try describing the app in a bit more detail.")
+            : content;
+
         patchMsg(chatId, asstId, (m) => ({
           ...m,
-          content,
+          content: display,
           sources,
           searched,
+          model,
+          meta: { model, secs, tokens: estimateTokens(content) },
           files: written.size ? [...written] : undefined,
         }));
-        patchChat(chatId, (c) => ({ ...c, updatedAt: Date.now() }));
+
+        // snapshot a new version in build mode
+        if (chatMode === "build" && written.size) {
+          const lastUserMsg = [...history]
+            .reverse()
+            .find((m) => m.role === "user");
+          const label =
+            typeof lastUserMsg?.content === "string"
+              ? lastUserMsg.content.slice(0, 40)
+              : "Build";
+          patchChat(chatId, (c) => {
+            const version: Version = {
+              id: uid(),
+              n: c.versions.length + 1,
+              label,
+              ts: Date.now(),
+              files: cloneFiles(c.files),
+            };
+            return {
+              ...c,
+              versions: [...c.versions, version],
+              activeVersion: version.id,
+              updatedAt: Date.now(),
+            };
+          });
+        } else {
+          patchChat(chatId, (c) => ({ ...c, updatedAt: Date.now() }));
+        }
       } catch (e) {
         const aborted = e instanceof Error && e.name === "AbortError";
         if (chatMode === "build" && content) applyFiles();
+        const status = e instanceof ApiError ? e.status : 0;
         const kind: ErrorKind =
-          e instanceof ApiError ? e.kind : aborted ? "other" : "network";
-        const suggested = aborted ? undefined : nextFallback(model, models, kind) || undefined;
+          e instanceof ApiError
+            ? e.kind
+            : e instanceof TypeError
+              ? "other"
+              : "other";
+        const suggested =
+          !aborted && kind !== "auth"
+            ? (nextFallback(model, models) ??
+              (isCompound(model) ? null : "groq/compound"))
+            : undefined;
         patchMsg(chatId, asstId, (m) => ({
           ...m,
-          content,
+          content: chatMode === "build" ? stripCodeFences(content) : content,
           sources,
           searched,
           files: written.size ? [...written] : undefined,
-          error: aborted ? undefined : e instanceof Error ? e.message : "Something went wrong",
+          error: aborted
+            ? undefined
+            : e instanceof Error
+              ? e.message
+              : "Something went wrong",
           errorKind: aborted ? undefined : kind,
-          suggestedModel: suggested,
+          suggestedModel: aborted ? undefined : suggested ?? undefined,
           stopped: aborted || undefined,
         }));
-        if (!aborted && !content) {
+        if (!aborted) {
           if (kind === "auth") toast("Invalid API key — update it in Settings");
-          else if (kind === "rate") toast("Rate limited by Groq — wait a moment and retry");
-          else toast("Request failed — check your API key or model");
+          else if (status === 429) toast("Rate limited by Groq — try again in a moment");
+          else if (!content) toast("Request failed — try the suggested model");
         }
       } finally {
         if (parseTimer) clearTimeout(parseTimer);
@@ -342,6 +404,31 @@ export default function App() {
   );
 
   /* ---------------- actions ---------------- */
+  const buildHistory = (
+    msgs: Msg[],
+    images?: ImageRef[]
+  ): ChatMessage[] => {
+    const base = msgs
+      .filter((m) => !m.error && (m.content || m.images?.length))
+      .map((m): ChatMessage => {
+        if (m.role === "user" && m.images?.length) {
+          const parts: ContentPart[] = [
+            ...m.images.map(
+              (img): ContentPart => ({
+                type: "image_url",
+                image_url: { url: img.url },
+              })
+            ),
+            { type: "text", text: m.content || "What do you see in this image?" },
+          ];
+          return { role: "user", content: parts };
+        }
+        return { role: m.role, content: m.content };
+      })
+      .slice(-24);
+    return base;
+  };
+
   const send = (text: string, attachments: Attachment[]) => {
     if (streamingId) return;
     if (!settings.apiKey) {
@@ -350,22 +437,26 @@ export default function App() {
       return;
     }
     const chatMode = active ? active.mode : pendingMode;
+    const images: ImageRef[] = attachments
+      .filter((a) => a.kind === "image" && a.dataUrl)
+      .map((a) => ({ name: a.name, url: a.dataUrl! }));
+
     let prompt = text;
-    if (chatMode === "chat" && attachments.length) {
-      prompt +=
-        "\n\n" +
-        attachments
-          .map(
-            (a) =>
-              `Attached file \`${a.name}\`:\n\`\`\`\n${a.content.slice(0, 20000)}\n\`\`\``
-          )
-          .join("\n\n");
+    if (chatMode === "chat") {
+      const textFiles = attachments.filter((a) => a.kind === "text" && a.content);
+      if (textFiles.length) {
+        prompt +=
+          (prompt ? "\n\n" : "") +
+          textFiles
+            .map(
+              (a) =>
+                `Attached file \`${a.name}\`:\n\`\`\`\n${(a.content || "").slice(0, 20000)}\n\`\`\``
+            )
+            .join("\n\n");
+      }
     }
 
-    const histBase: ChatMessage[] = (active?.messages || [])
-      .filter((m) => !m.error && m.content)
-      .map((m) => ({ role: m.role, content: m.content }))
-      .slice(-24);
+    const histBase = buildHistory(active?.messages || []);
 
     let chatId = active?.id;
     if (!chatId) {
@@ -377,11 +468,11 @@ export default function App() {
 
     const wsFiles: Record<string, VFile> = {};
     if (chatMode === "build") {
-      for (const a of attachments) {
+      for (const a of attachments.filter((a) => a.kind === "text" && a.content)) {
         wsFiles[a.name] = {
           path: a.name,
           lang: langFromPath(a.name),
-          content: a.content,
+          content: a.content!,
           updatedAt: Date.now(),
         };
       }
@@ -389,9 +480,15 @@ export default function App() {
 
     const isFirst = (active?.messages.length ?? 0) === 0;
     const title = isFirst
-      ? (text.trim() || attachments[0]?.name || "New chat").slice(0, 48)
+      ? (text.trim() || (images.length ? images[0].name : "") || "New chat").slice(0, 48)
       : undefined;
-    const userMsg: Msg = { id: uid(), role: "user", content: prompt, ts: Date.now() };
+    const userMsg: Msg = {
+      id: uid(),
+      role: "user",
+      content: prompt,
+      ts: Date.now(),
+      images: images.length ? images : undefined,
+    };
     const targetId = chatId;
     patchChat(targetId, (c) => ({
       ...c,
@@ -401,9 +498,27 @@ export default function App() {
       messages: [...c.messages, userMsg],
     }));
     if (Object.keys(wsFiles).length) {
-      toast(`${attachments.length} file${attachments.length > 1 ? "s" : ""} added to workspace`);
+      toast(`${Object.keys(wsFiles).length} file(s) added to workspace`);
     }
-    runAssistant(targetId, chatMode, [...histBase, { role: "user", content: prompt }]);
+
+    const finalContent: string | ContentPart[] = images.length
+      ? [
+          ...images.map(
+            (img): ContentPart => ({
+              type: "image_url",
+              image_url: { url: img.url },
+            })
+          ),
+          { type: "text", text: prompt || "What do you see in this image?" },
+        ]
+      : prompt;
+
+    runAssistant(
+      targetId,
+      chatMode,
+      [...histBase, { role: "user", content: finalContent }],
+      images
+    );
   };
 
   const regenerate = () => {
@@ -414,55 +529,112 @@ export default function App() {
     if (idx < 0) return;
     const kept = msgs.slice(0, idx + 1);
     patchChat(active.id, (c) => ({ ...c, messages: kept }));
-    const history: ChatMessage[] = kept
-      .filter((m) => !m.error && m.content)
-      .map((m) => ({ role: m.role, content: m.content }))
-      .slice(-24);
-    runAssistant(active.id, active.mode, history);
+    runAssistant(active.id, active.mode, buildHistory(kept));
   };
 
-  /** Retry on the suggested fallback model (keeps Auto on "auto"). */
   const autoRetry = () => {
     if (!active || streamingId || !settings.apiKey) return;
-    const failed = [...active.messages].reverse().find((m) => m.role === "assistant");
-    const target = failed?.suggestedModel;
-    if (!target) {
+    const msgs = active.messages;
+    let ai = msgs.length - 1;
+    while (ai >= 0 && msgs[ai].role === "assistant") ai--;
+    if (ai < 0) return;
+    const userMsg = msgs[ai];
+    const kept = msgs.slice(0, ai);
+    const fallback =
+      msgs[msgs.length - 1].suggestedModel ||
+      nextFallback(settings.model, models) ||
+      (isCompound(settings.model) ? null : "groq/compound");
+    if (!fallback) {
       regenerate();
       return;
     }
     if (settings.model === "auto") {
-      setSettings((s) => ({ ...s, model: target }));
-      toast(`Auto switched to ${target.replace(/^(meta-llama|mistralai)\//, "")}`);
+      setSettings((s) => ({ ...s, model: fallback }));
+      toast(`Auto-switched model to ${fallback.replace(/^meta-llama\//, "")}`);
     }
-    const msgs = active.messages.filter((m) => !(m.role === "assistant" && m.error));
-    patchChat(active.id, (c) => ({ ...c, messages: msgs }));
-    const history: ChatMessage[] = msgs
-      .filter((m) => !m.error && m.content)
-      .map((m) => ({ role: m.role, content: m.content }))
-      .slice(-24);
-    window.setTimeout(() => runAssistant(active.id, active.mode, history), 60);
+    patchChat(active.id, (c) => ({ ...c, messages: kept }));
+    const content: string | ContentPart[] = userMsg.images?.length
+      ? [
+          ...userMsg.images.map(
+            (img): ContentPart => ({
+              type: "image_url",
+              image_url: { url: img.url },
+            })
+          ),
+          { type: "text", text: userMsg.content || "What do you see in this image?" },
+        ]
+      : userMsg.content;
+    runAssistant(
+      active.id,
+      active.mode,
+      [...buildHistory(kept), { role: "user", content }],
+      userMsg.images
+    );
   };
 
   const stop = () => abortRef.current?.abort();
 
   const switchMode = (m: Mode) => {
-    if (active) {
-      patchChat(active.id, (c) => ({ ...c, mode: m, updatedAt: Date.now() }));
+    if (active?.mode === m) return;
+    const candidates = chatList
+      .filter((c) => c.mode === m)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    if (m === "build") {
+      // always a fresh build thread (reuse an untouched empty one)
+      const empty = candidates.find((c) => c.messages.length === 0);
+      if (empty) {
+        setActiveId(empty.id);
+      } else {
+        const c = createChat("build");
+        setChats((p) => ({ ...p, [c.id]: c }));
+        setActiveId(c.id);
+      }
     } else {
-      setPendingMode(m);
+      const withMsgs = candidates.find((c) => c.messages.length > 0);
+      if (withMsgs) {
+        setActiveId(withMsgs.id);
+      } else {
+        setActiveId(null);
+        setPendingMode("chat");
+      }
     }
+  };
+
+  const switchVersion = (versionId: string) => {
+    if (!active) return;
+    const v = active.versions.find((x) => x.id === versionId);
+    if (!v) return;
+    patchChat(active.id, (c) => ({
+      ...c,
+      files: cloneFiles(v.files),
+      activeVersion: versionId,
+    }));
+  };
+
+  const patchFiles = (chatId: string, fn: (f: Record<string, VFile>) => Record<string, VFile>) => {
+    patchChat(chatId, (c) => {
+      const files = fn(c.files);
+      let versions = c.versions;
+      if (c.activeVersion) {
+        versions = c.versions.map((v) =>
+          v.id === c.activeVersion ? { ...v, files: fn(cloneFiles(v.files)) } : v
+        );
+      }
+      return { ...c, files, versions };
+    });
   };
 
   const attachToWorkspace = (files: Attachment[]) => {
     const updates: Record<string, VFile> = {};
-    for (const a of files) {
+    for (const a of files.filter((x) => x.kind === "text" && x.content)) {
       updates[a.name] = {
         path: a.name,
         lang: langFromPath(a.name),
-        content: a.content,
+        content: a.content!,
         updatedAt: Date.now(),
       };
     }
+    if (!Object.keys(updates).length) return;
     if (active && active.mode === "build") {
       patchChat(active.id, (c) => ({ ...c, files: { ...c.files, ...updates } }));
     } else {
@@ -471,7 +643,24 @@ export default function App() {
       setChats((p) => ({ ...p, [c.id]: c }));
       setActiveId(c.id);
     }
-    toast(`${files.length} file${files.length > 1 ? "s" : ""} added to workspace`);
+    toast(`${Object.keys(updates).length} file(s) added to workspace`);
+  };
+
+  const exportChat = (id: string) => {
+    const c = chats[id];
+    if (!c) return;
+    const lines = [`# ${c.title}`, `_${new Date(c.updatedAt).toLocaleString()}_`, ""];
+    for (const m of c.messages) {
+      lines.push(`## ${m.role === "user" ? "You" : "ChatGPT"}`, "", m.content || "", "");
+    }
+    const blob = new Blob([lines.join("\n")], { type: "text/markdown" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${c.title.replace(/[^\w\d-]+/g, "-").slice(0, 40) || "chat"}.md`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    toast("Exported as Markdown");
   };
 
   const saveKey = (k: string) => {
@@ -506,6 +695,7 @@ export default function App() {
         onNew={() => setActiveId(null)}
         onRename={(id, t) => patchChat(id, (c) => ({ ...c, title: t }))}
         onDelete={deleteChat}
+        onExport={exportChat}
         onSettings={() => setSettingsOpen(true)}
         hasKey={!!settings.apiKey}
       />
@@ -580,10 +770,12 @@ export default function App() {
           className="flex min-h-0 flex-1 flex-col md:flex-row"
           style={{ "--ide": `${idePct}%` } as React.CSSProperties}
         >
-          {/* chat column — fills everything unless the sandbox is open */}
+          {/* chat column — full width unless the sandbox is open */}
           <section
-            className={`flex min-h-0 min-w-0 flex-1 flex-col transition-[width] duration-300 ease-smooth md:flex-none md:items-stretch ${
-              showIde ? "md:[width:calc(100%-var(--ide)-4px)]" : "md:w-full"
+            className={`flex min-h-0 min-w-0 flex-1 flex-col transition-[width] duration-300 ease-smooth ${
+              showIde
+                ? "md:flex-none md:[width:calc(100%-var(--ide)-4px)]"
+                : "md:w-full"
             }`}
           >
             {isEmpty ? (
@@ -608,6 +800,7 @@ export default function App() {
                     onAttachToWorkspace={attachToWorkspace}
                     hasKey={!!settings.apiKey}
                     onNeedKey={() => setSettingsOpen(true)}
+                    toast={toast}
                   />
                 </div>
 
@@ -628,6 +821,7 @@ export default function App() {
                 <ChatView
                   chat={active}
                   streamingId={streamingId}
+                  pendingFile={pendingFilePath}
                   onRegenerate={regenerate}
                   onAutoRetry={autoRetry}
                   onOpenFile={(p) => setFocusFile({ path: p, n: Date.now() })}
@@ -645,6 +839,7 @@ export default function App() {
                       onAttachToWorkspace={attachToWorkspace}
                       hasKey={!!settings.apiKey}
                       onNeedKey={() => setSettingsOpen(true)}
+                      toast={toast}
                     />
                   </div>
                 </div>
@@ -667,7 +862,7 @@ export default function App() {
                   setIdePct(Math.min(75, Math.max(35, pct)));
                 }}
                 onPointerUp={() => (dragRef.current = false)}
-                className="anim-fade hidden w-1 shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-link/50 md:block"
+                className="hidden w-1 shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-link/50 md:block"
                 style={{ touchAction: "none" }}
               />
               <section className="anim-slidein-right h-[45%] min-w-0 shrink-0 border-t border-white/10 md:h-auto md:border-l md:border-t-0 md:[width:var(--ide)]">
@@ -677,40 +872,36 @@ export default function App() {
                   pendingFile={pendingFilePath}
                   focusFile={focusFile}
                   onEditFile={(path, content) =>
-                    patchChat(active.id, (c) => ({
-                      ...c,
-                      files: {
-                        ...c.files,
-                        [path]: { ...c.files[path], content, updatedAt: Date.now() },
-                      },
+                    patchFiles(active.id, (f) => ({
+                      ...f,
+                      [path]: { ...f[path], content, updatedAt: Date.now() },
                     }))
                   }
                   onAddFile={(path) => {
                     const clean = path.replace(/^\.\//, "").trim();
                     if (!clean) return;
-                    patchChat(active.id, (c) => ({
-                      ...c,
-                      files: {
-                        ...c.files,
-                        [clean]: {
-                          path: clean,
-                          lang: langFromPath(clean),
-                          content: "",
-                          updatedAt: Date.now(),
-                        },
+                    patchFiles(active.id, (f) => ({
+                      ...f,
+                      [clean]: {
+                        path: clean,
+                        lang: langFromPath(clean),
+                        content: "",
+                        updatedAt: Date.now(),
                       },
                     }));
                     toast(`Created ${clean}`);
                   }}
                   onDeleteFile={(path) => {
-                    patchChat(active.id, (c) => {
-                      const files = { ...c.files };
+                    patchFiles(active.id, (f) => {
+                      const files = { ...f };
                       delete files[path];
-                      return { ...c, files };
+                      return files;
                     });
                     toast(`Deleted ${path}`);
                   }}
                   onQuickStart={(p) => send(p, [])}
+                  onSwitchVersion={switchVersion}
+                  toast={toast}
                 />
               </section>
             </>

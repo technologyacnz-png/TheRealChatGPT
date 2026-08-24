@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import {
+  Download,
   KeyRound,
   MoreHorizontal,
   Pencil,
@@ -22,6 +23,7 @@ interface Props {
   onNew: () => void;
   onRename: (id: string, title: string) => void;
   onDelete: (id: string) => void;
+  onExport: (id: string) => void;
   onSettings: () => void;
   hasKey: boolean;
 }
@@ -36,6 +38,7 @@ export default function Sidebar({
   onNew,
   onRename,
   onDelete,
+  onExport,
   onSettings,
   hasKey,
 }: Props) {
@@ -197,6 +200,15 @@ export default function Sidebar({
                             className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-ink-100 hover:bg-white/10"
                           >
                             <Pencil size={14} /> Rename
+                          </button>
+                          <button
+                            onClick={() => {
+                              onExport(c.id);
+                              setMenuFor(null);
+                            }}
+                            className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-ink-100 hover:bg-white/10"
+                          >
+                            <Download size={14} /> Export Markdown
                           </button>
                           <button
                             onClick={() => {

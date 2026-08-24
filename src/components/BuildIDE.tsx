@@ -1,11 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Editor from "@monaco-editor/react";
 import {
+  Check,
   ChevronDown,
+  ChevronRight,
   Code2,
   ExternalLink,
   Eye,
   FileCode,
+  Folder,
+  FolderOpen,
+  History,
   Loader2,
   Play,
   Plus,
@@ -15,8 +20,10 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { buildPreview, langFromPath, monacoLang } from "../lib/files";
-import type { Chat } from "../lib/store";
+import { buildFileTree, buildPreview, langFromPath, monacoLang } from "../lib/files";
+import type { TreeNode } from "../lib/files";
+import { timeAgo } from "../lib/store";
+import type { Chat, Version } from "../lib/store";
 
 interface LogEntry {
   level: "log" | "warn" | "error" | "info" | "sys";
@@ -33,6 +40,8 @@ interface Props {
   onAddFile: (path: string) => void;
   onDeleteFile: (path: string) => void;
   onQuickStart: (prompt: string) => void;
+  onSwitchVersion: (id: string) => void;
+  toast: (text: string) => void;
 }
 
 const LEVEL_COLOR: Record<LogEntry["level"], string> = {
@@ -53,14 +62,84 @@ const LANG_DOT: Record<string, string> = {
   json: "text-ink-300",
   python: "text-[#3572a5]",
   markdown: "text-ink-300",
+  svg: "text-[#ffb13b]",
 };
 
 const QUICK_STARTS = [
   "Build a pomodoro timer with session stats",
   "Make a landing page for a specialty coffee roastery",
   "Create a playable snake game with high-score tracking",
-  "Build a markdown notes app with live preview",
+  "Build a React todo app in TSX with dark mode",
 ];
+
+function TreeItem({
+  node,
+  depth,
+  activePath,
+  onSelect,
+  expanded,
+  toggleDir,
+}: {
+  node: TreeNode;
+  depth: number;
+  activePath: string | null;
+  onSelect: (path: string) => void;
+  expanded: Set<string>;
+  toggleDir: (path: string) => void;
+}) {
+  if (node.isDir) {
+    const isOpen = expanded.has(node.path);
+    return (
+      <div>
+        <button
+          onClick={() => toggleDir(node.path)}
+          className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-xs text-ink-300 transition-colors hover:bg-white/5"
+          style={{ paddingLeft: 8 + depth * 12 }}
+        >
+          {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+          {isOpen ? (
+            <FolderOpen size={13} className="text-link" />
+          ) : (
+            <Folder size={13} className="text-link" />
+          )}
+          <span className="font-medium">{node.name}</span>
+          <span className="ml-auto text-[10px] text-ink-500">
+            {node.children.length}
+          </span>
+        </button>
+        {isOpen &&
+          node.children.map((c) => (
+            <TreeItem
+              key={c.path}
+              node={c}
+              depth={depth + 1}
+              activePath={activePath}
+              onSelect={onSelect}
+              expanded={expanded}
+              toggleDir={toggleDir}
+            />
+          ))}
+      </div>
+    );
+  }
+  const lang = langFromPath(node.path);
+  return (
+    <div className="group relative">
+      <button
+        onClick={() => onSelect(node.path)}
+        className={`flex w-full items-center gap-1.5 rounded-md py-1.5 pl-2 pr-6 text-left font-mono text-xs transition-colors ${
+          activePath === node.path
+            ? "bg-ink-700 text-ink-100"
+            : "text-ink-300 hover:bg-white/5"
+        }`}
+        style={{ paddingLeft: 8 + depth * 12 + 14 }}
+      >
+        <FileCode size={13} className={`shrink-0 ${LANG_DOT[lang] || "text-ink-400"}`} />
+        <span className="truncate">{node.name}</span>
+      </button>
+    </div>
+  );
+}
 
 export default function BuildIDE({
   chat,
@@ -71,6 +150,8 @@ export default function BuildIDE({
   onAddFile,
   onDeleteFile,
   onQuickStart,
+  onSwitchVersion,
+  toast,
 }: Props) {
   const [tab, setTab] = useState<"code" | "preview">("code");
   const [activePath, setActivePath] = useState<string | null>(null);
@@ -79,8 +160,11 @@ export default function BuildIDE({
   const [autoRun, setAutoRun] = useState(true);
   const [srcDoc, setSrcDoc] = useState<string | null>(null);
   const [runCount, setRunCount] = useState(0);
+  const [bundling, setBundling] = useState(false);
   const [newName, setNewName] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [versionsOpen, setVersionsOpen] = useState(false);
+  const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(new Set());
   const consoleRef = useRef<HTMLDivElement>(null);
   const prevChatId = useRef(chat.id);
   const prevKeys = useRef<string>("");
@@ -88,20 +172,38 @@ export default function BuildIDE({
   const files = chat.files;
   const paths = Object.keys(files).sort();
   const active = activePath ? files[activePath] || null : null;
+  const tree = useMemo(() => buildFileTree(paths), [paths.join("|")]);
+  const versions: Version[] = chat.versions;
+  const activeVersion = versions.find((v) => v.id === chat.activeVersion) || null;
 
   const now = () => new Date().toLocaleTimeString([], { hour12: false });
   const pushLog = useCallback((level: LogEntry["level"], text: string) => {
     setLogs((prev) => [...prev.slice(-299), { level, text, t: now() }]);
   }, []);
 
-  // jump to a file requested from the chat pane
-  useEffect(() => {
-    if (focusFile) {
-      setActivePath(focusFile.path);
-      setTab("code");
-    }
+  const expanded = useMemo(() => {
+    const all = new Set<string>();
+    const walk = (nodes: TreeNode[]) => {
+      for (const n of nodes) {
+        if (n.isDir) {
+          if (!collapsedDirs.has(n.path)) all.add(n.path);
+          walk(n.children);
+        }
+      }
+    };
+    walk(tree);
+    return all;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focusFile?.n]);
+  }, [tree, collapsedDirs]);
+
+  const toggleDir = (path: string) => {
+    setCollapsedDirs((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  };
 
   // reset on chat switch
   useEffect(() => {
@@ -112,8 +214,19 @@ export default function BuildIDE({
       setSrcDoc(null);
       setRunCount(0);
       setTab("code");
+      setCollapsedDirs(new Set());
+      prevKeys.current = "";
     }
   }, [chat.id]);
+
+  // jump to a file requested from the chat pane
+  useEffect(() => {
+    if (focusFile) {
+      setActivePath(focusFile.path);
+      setTab("code");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusFile?.n]);
 
   // keep a valid file selected; auto-open newly written files
   useEffect(() => {
@@ -124,10 +237,10 @@ export default function BuildIDE({
       setActivePath(null);
       return;
     }
-    const newest = [...paths].sort(
-      (a, b) => files[b].updatedAt - files[a].updatedAt
-    )[0];
     if (!activePath || !files[activePath]) {
+      const newest = [...paths].sort(
+        (a, b) => files[b].updatedAt - files[a].updatedAt
+      )[0];
       setActivePath(newest);
       return;
     }
@@ -157,20 +270,32 @@ export default function BuildIDE({
   }, [logs, consoleOpen]);
 
   const run = useCallback(
-    (silent: boolean) => {
-      const { html, warnings } = buildPreview(files);
-      if (!html) {
+    async (silent: boolean) => {
+      if (paths.length === 0) {
         pushLog("warn", "Nothing to run yet — the workspace is empty.");
         return;
       }
-      setLogs([]);
-      pushLog("sys", `▶ Run #${runCount + 1} — ${paths.length} file${paths.length === 1 ? "" : "s"} bundled`);
-      for (const w of warnings) pushLog("warn", w);
-      setSrcDoc(html);
-      setRunCount((c) => c + 1);
-      if (!silent) setTab("preview");
+      setBundling(true);
+      try {
+        const { html, warnings } = await buildPreview(files);
+        if (!html) return;
+        setLogs([]);
+        const hasTs = paths.some((p) => /\.(ts|tsx|jsx)$/i.test(p));
+        pushLog(
+          "sys",
+          `▶ Run #${runCount + 1} — ${paths.length} file${paths.length === 1 ? "" : "s"} bundled${
+            hasTs ? " · TS transpiled" : ""
+          }`
+        );
+        for (const w of warnings) pushLog("warn", w);
+        setSrcDoc(html);
+        setRunCount((c) => c + 1);
+        if (!silent) setTab("preview");
+      } finally {
+        setBundling(false);
+      }
     },
-    [files, paths.length, pushLog, runCount]
+    [files, paths, pushLog, runCount]
   );
 
   // auto-run (debounced, skipped while the AI is still writing)
@@ -202,8 +327,9 @@ export default function BuildIDE({
           </div>
           <h3 className="text-lg font-semibold text-ink-100">The sandbox is empty</h3>
           <p className="mt-2 text-sm leading-6 text-ink-400">
-            Describe an app in the chat and watch the AI write real files here —
-            then run them live in your browser.
+            Describe an app in the chat — the AI writes a full project here
+            (index.html, src/ modules, public/ assets, even .tsx) and you run it
+            live.
           </p>
           <div className="mt-5 flex flex-wrap justify-center gap-2">
             {QUICK_STARTS.map((q) => (
@@ -230,13 +356,83 @@ export default function BuildIDE({
           className={`live-dot h-2 w-2 rounded-full ${streaming ? "bg-warn" : "bg-ok"}`}
         />
         <span className="text-sm font-semibold text-ink-100">Sandbox</span>
+
+        {/* versions */}
+        {versions.length > 0 && (
+          <div className="relative">
+            <button
+              onClick={() => setVersionsOpen((v) => !v)}
+              className={`flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
+                versionsOpen
+                  ? "bg-white/15 text-ink-100"
+                  : "bg-white/5 text-ink-200 hover:bg-white/10"
+              }`}
+            >
+              <History size={12} className="text-link" />
+              Versions
+              <span className="rounded-full bg-ink-600 px-1.5 py-px font-mono text-[10px]">
+                v{activeVersion?.n ?? versions.length}
+              </span>
+              <ChevronDown
+                size={11}
+                className={`transition-transform ${versionsOpen ? "rotate-180" : ""}`}
+              />
+            </button>
+            {versionsOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-40"
+                  onClick={() => setVersionsOpen(false)}
+                />
+                <div className="anim-scalein absolute left-0 top-9 z-50 w-72 origin-top-left overflow-hidden rounded-xl border border-white/10 bg-ink-700 shadow-2xl">
+                  <p className="border-b border-white/5 px-3 py-2 text-[11px] font-semibold uppercase tracking-wide text-ink-400">
+                    Build history
+                  </p>
+                  <div className="max-h-64 overflow-y-auto p-1">
+                    {[...versions].reverse().map((v) => (
+                      <button
+                        key={v.id}
+                        onClick={() => {
+                          onSwitchVersion(v.id);
+                          setVersionsOpen(false);
+                          toast(`Loaded version ${v.n}`);
+                        }}
+                        className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                          chat.activeVersion === v.id
+                            ? "bg-white/10"
+                            : "hover:bg-white/5"
+                        }`}
+                      >
+                        <span className="flex h-6 w-8 shrink-0 items-center justify-center rounded-md bg-ink-600 font-mono text-[10px] font-semibold text-link">
+                          v{v.n}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-xs font-medium text-ink-100">
+                            {v.label || `Build ${v.n}`}
+                          </span>
+                          <span className="block text-[10px] text-ink-400">
+                            {Object.keys(v.files).length} files · {timeAgo(v.ts)}
+                          </span>
+                        </span>
+                        {chat.activeVersion === v.id && (
+                          <Check size={13} className="shrink-0 text-ok" />
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
         <span className="text-xs text-ink-400">
           {paths.length} file{paths.length === 1 ? "" : "s"}
         </span>
         {streaming && pendingFile && (
-          <span className="flex items-center gap-1.5 truncate text-xs text-warn">
+          <span className="flex min-w-0 items-center gap-1.5 truncate text-xs text-warn">
             <Loader2 size={11} className="spin-slow" />
-            writing <span className="font-mono">{pendingFile}</span>
+            writing <span className="truncate font-mono">{pendingFile}</span>
           </span>
         )}
         <div className="flex-1" />
@@ -257,7 +453,7 @@ export default function BuildIDE({
             title="Refresh preview"
             className="rounded-lg p-1.5 text-ink-300 transition-colors hover:bg-white/5 hover:text-ink-100"
           >
-            <RefreshCw size={14} />
+            <RefreshCw size={14} className={bundling ? "spin-slow" : ""} />
           </button>
         )}
         {srcDoc && (
@@ -271,10 +467,15 @@ export default function BuildIDE({
         )}
         <button
           onClick={() => run(false)}
-          disabled={paths.length === 0}
+          disabled={paths.length === 0 || bundling}
           className="flex items-center gap-1.5 rounded-full bg-ink-100 px-3.5 py-1.5 text-[13px] font-semibold text-ink-900 transition-transform hover:scale-[1.04] active:scale-95 disabled:opacity-40"
         >
-          <Play size={12} fill="currentColor" /> Run
+          {bundling ? (
+            <Loader2 size={12} className="spin-slow" />
+          ) : (
+            <Play size={12} fill="currentColor" />
+          )}
+          {bundling ? "Bundling…" : "Run"}
         </button>
       </div>
 
@@ -327,14 +528,14 @@ export default function BuildIDE({
         {tab === "code" ? (
           <>
             {/* file tree */}
-            <div className="flex w-44 shrink-0 flex-col border-r border-white/5 bg-ink-900/50">
+            <div className="flex w-48 shrink-0 flex-col border-r border-white/5 bg-ink-900/50">
               <div className="flex items-center justify-between px-3 py-2">
                 <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-400">
-                  Files
+                  Project
                 </span>
                 <button
                   onClick={() => setNewName(newName === null ? "" : null)}
-                  title="New file"
+                  title="New file (paths like src/app.js work)"
                   className="rounded-md p-1 text-ink-400 transition-colors hover:bg-white/5 hover:text-ink-100"
                 >
                   {newName === null ? <Plus size={13} /> : <X size={13} />}
@@ -354,52 +555,27 @@ export default function BuildIDE({
                       if (e.key === "Escape") setNewName(null);
                     }}
                     onBlur={() => setNewName(null)}
-                    placeholder="app.js"
+                    placeholder="src/route.ts"
                     className="w-full rounded-md bg-ink-700 px-2 py-1.5 font-mono text-xs text-ink-100 ring-1 ring-link/50 placeholder:text-ink-500"
                   />
                 </div>
               )}
               <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-2">
-                {paths.map((p) => {
-                  const lang = langFromPath(p);
-                  return (
-                    <div key={p} className="group relative">
-                      <button
-                        onClick={() => setActivePath(p)}
-                        className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left font-mono text-xs transition-colors ${
-                          activePath === p
-                            ? "bg-ink-700 text-ink-100"
-                            : "text-ink-300 hover:bg-white/5"
-                        }`}
-                      >
-                        <FileCode
-                          size={13}
-                          className={`shrink-0 ${LANG_DOT[lang] || "text-ink-400"}`}
-                        />
-                        <span className="truncate">{p}</span>
-                      </button>
-                      <button
-                        onClick={() => {
-                          if (confirmDelete === p) {
-                            onDeleteFile(p);
-                            setConfirmDelete(null);
-                          } else {
-                            setConfirmDelete(p);
-                            setTimeout(() => setConfirmDelete(null), 2200);
-                          }
-                        }}
-                        title={confirmDelete === p ? "Click again to confirm" : "Delete file"}
-                        className={`absolute right-1 top-1/2 -translate-y-1/2 rounded p-1 transition-all ${
-                          confirmDelete === p
-                            ? "bg-danger text-white opacity-100"
-                            : "text-ink-400 opacity-0 hover:bg-white/10 hover:text-danger group-hover:opacity-100"
-                        }`}
-                      >
-                        <Trash2 size={11} />
-                      </button>
-                    </div>
-                  );
-                })}
+                {tree.map((n) => (
+                  <TreeItem
+                    key={n.path}
+                    node={n}
+                    depth={0}
+                    activePath={activePath}
+                    onSelect={setActivePath}
+                    expanded={expanded}
+                    toggleDir={toggleDir}
+                  />
+                ))}
+              </div>
+              <div className="border-t border-white/5 px-3 py-2 text-[10px] leading-4 text-ink-500">
+                .ts/.tsx/.jsx auto-transpile · React via CDN · public/ served as
+                assets
               </div>
             </div>
 
@@ -469,6 +645,14 @@ export default function BuildIDE({
         ) : (
           /* preview */
           <div className="relative min-w-0 flex-1 bg-white">
+            {bundling && (
+              <div className="absolute inset-0 z-10 flex items-center justify-center bg-ink-850/80">
+                <span className="flex items-center gap-2 text-sm text-ink-200">
+                  <Loader2 size={16} className="spin-slow text-link" /> Bundling
+                  project…
+                </span>
+              </div>
+            )}
             {srcDoc ? (
               <iframe
                 key={runCount}

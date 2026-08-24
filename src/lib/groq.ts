@@ -1,6 +1,9 @@
-import type { ErrorKind, ModelInfo, Source } from "./store";
+import type { ModelInfo, Source } from "./store";
+import { searchGuidance } from "./store";
 
 const API = "https://api.groq.com/openai/v1";
+
+export type ErrorKind = "auth" | "size" | "rate" | "other";
 
 export class ApiError extends Error {
   status: number;
@@ -28,7 +31,8 @@ async function readError(res: Response): Promise<never> {
   } catch {
     /* keep default */
   }
-  if (res.status === 413) msg = "Request Entity Too Large — the request exceeded this model's limits.";
+  if (res.status === 413)
+    msg = "Request Entity Too Large — the request exceeded this model's limits.";
   throw new ApiError(res.status, msg);
 }
 
@@ -44,9 +48,13 @@ export async function fetchModels(apiKey: string): Promise<ModelInfo[]> {
   );
 }
 
+export type ContentPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string } };
+
 export interface ChatMessage {
   role: "system" | "user" | "assistant";
-  content: string;
+  content: string | ContentPart[];
 }
 
 export interface StreamOpts {
@@ -150,32 +158,87 @@ export async function streamChat(opts: StreamOpts): Promise<void> {
   }
 }
 
-/** CORS-friendly live web search used as a fallback for non-compound models. */
-export async function webFallbackSearch(query: string): Promise<Source[]> {
+/** Boost recency-sensitive queries so search engines return current results. */
+function boostQuery(query: string): string {
+  const now = new Date();
+  const recency =
+    /\b(latest|newest|recent|recently|today|tonight|current(ly)?|now|this (week|month|year)|just (released|announced|dropped)|update[d]?s?|news|release[d]?|announce[d]?|price|score|standings?|weather)\b/i.test(
+      query
+    );
+  if (!recency) return query;
+  const month = now.toLocaleString("en-US", { month: "long" });
+  return `${query} ${month} ${now.getFullYear()}`;
+}
+
+async function wikipediaSearch(query: string): Promise<Source[]> {
   try {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 8000);
+    const timer = setTimeout(() => ctrl.abort(), 7000);
     const res = await fetch(
       `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
-        query
-      )}&format=json&origin=*&srlimit=5`,
+        boostQuery(query)
+      )}&format=json&origin=*&srlimit=4&srsort=relevance`,
       { signal: ctrl.signal }
     );
     clearTimeout(timer);
     if (!res.ok) return [];
     const j = await res.json();
-    const items = (j?.query?.search || []) as {
-      title: string;
-      snippet: string;
-    }[];
+    const items = (j?.query?.search || []) as { title: string; snippet: string }[];
     return items.map((s) => ({
       title: s.title,
-      url: `https://en.wikipedia.org/wiki/${encodeURIComponent(
-        s.title.replace(/ /g, "_")
-      )}`,
+      url: `https://en.wikipedia.org/wiki/${encodeURIComponent(s.title.replace(/ /g, "_"))}`,
       snippet: s.snippet.replace(/<[^>]+>/g, ""),
     }));
   } catch {
     return [];
   }
 }
+
+async function duckDuckGoSearch(query: string): Promise<Source[]> {
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 7000);
+    const res = await fetch(
+      `https://api.duckduckgo.com/?q=${encodeURIComponent(boostQuery(query))}&format=json&no_html=1&t=chatapp`,
+      { signal: ctrl.signal }
+    );
+    clearTimeout(timer);
+    if (!res.ok) return [];
+    const j = await res.json();
+    const out: Source[] = [];
+    if (j?.AbstractText && j?.AbstractURL) {
+      out.push({ title: j.Heading || j.AbstractSource || "Result", url: j.AbstractURL, snippet: j.AbstractText });
+    }
+    const flat: { Text?: string; FirstURL?: string; Topics?: unknown[] }[] = [];
+    const push = (t: unknown) => {
+      if (!t || typeof t !== "object") return;
+      const o = t as { Text?: string; FirstURL?: string; Topics?: unknown[] };
+      if (o.FirstURL && o.Text) flat.push(o);
+      if (Array.isArray(o.Topics)) o.Topics.forEach(push);
+    };
+    (j?.RelatedTopics || []).forEach(push);
+    (j?.Results || []).forEach(push);
+    for (const t of flat.slice(0, 4)) {
+      if (t.FirstURL && t.Text) out.push({ title: t.Text.split(" - ")[0], url: t.FirstURL, snippet: t.Text });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/** CORS-friendly live web search used for non-compound models. */
+export async function webFallbackSearch(query: string): Promise<Source[]> {
+  const [wiki, ddg] = await Promise.all([
+    wikipediaSearch(query),
+    duckDuckGoSearch(query),
+  ]);
+  const seen = new Set<string>();
+  return [...ddg, ...wiki].filter((s) => {
+    if (seen.has(s.url)) return false;
+    seen.add(s.url);
+    return true;
+  }).slice(0, 8);
+}
+
+export { searchGuidance };

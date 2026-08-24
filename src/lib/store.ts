@@ -1,11 +1,20 @@
 export type Mode = "chat" | "build";
 
-export type ErrorKind = "auth" | "rate" | "size" | "network" | "other";
-
 export interface Source {
   title: string;
   url: string;
   snippet?: string;
+}
+
+export interface ImageRef {
+  name: string;
+  url: string;
+}
+
+export interface MsgMeta {
+  model: string;
+  secs: number;
+  tokens: number;
 }
 
 export interface Msg {
@@ -15,9 +24,11 @@ export interface Msg {
   ts: number;
   model?: string;
   sources?: Source[];
+  images?: ImageRef[];
   files?: string[];
+  meta?: MsgMeta;
   error?: string;
-  errorKind?: ErrorKind;
+  errorKind?: string;
   suggestedModel?: string;
   stopped?: boolean;
   searched?: boolean;
@@ -30,6 +41,14 @@ export interface VFile {
   updatedAt: number;
 }
 
+export interface Version {
+  id: string;
+  n: number;
+  label: string;
+  ts: number;
+  files: Record<string, VFile>;
+}
+
 export interface Chat {
   id: string;
   title: string;
@@ -38,6 +57,8 @@ export interface Chat {
   mode: Mode;
   messages: Msg[];
   files: Record<string, VFile>;
+  versions: Version[];
+  activeVersion: string | null;
 }
 
 export interface Settings {
@@ -58,72 +79,48 @@ export interface ModelOption extends ModelInfo {
   blurb: string;
 }
 
-/** "Auto" intelligently routes each request to the best live Groq model. */
-export const AUTO_MODEL: ModelOption = {
-  id: "auto",
-  blurb: "Smart routing · live web search · auto-switches on errors",
-  search: true,
-};
-
 /** Compound systems always exist on Groq and carry native live web search. */
 export const PINNED_MODELS: ModelOption[] = [
   {
     id: "groq/compound",
-    blurb: "Reasoning system · live web search",
+    blurb: "Reasoning system · native live web search",
     search: true,
     context_window: 131072,
   },
   {
     id: "groq/compound-mini",
-    blurb: "Fast compound · live web search",
+    blurb: "Fast compound · native live web search",
     search: true,
     context_window: 131072,
   },
+];
+
+export const AUTO_MODEL: ModelOption = {
+  id: "auto",
+  blurb: "Routes to the best live model · auto-switches on errors",
+  search: true,
+  context_window: 131072,
+};
+
+export const SIZE_FALLBACKS = [
+  "meta-llama/llama-3.3-70b-versatile",
+  "openai/gpt-oss-120b",
+  "llama-3.1-8b-instant",
+];
+
+export const VISION_FALLBACKS = [
+  "meta-llama/llama-4-maverick-17b-128e-instruct",
+  "meta-llama/llama-4-scout-17b-16e-instruct",
+  "llama-3.2-90b-vision-preview",
+  "llama-3.2-11b-vision-preview",
 ];
 
 export function isCompound(model: string): boolean {
   return model.startsWith("groq/compound");
 }
 
-/** Resolve "auto" to the best live model: compound → versatile → largest context. */
-export function resolveModel(requested: string, live: ModelInfo[]): string {
-  if (requested !== "auto") return requested;
-  const ids = new Set(live.map((m) => m.id));
-  for (const p of ["groq/compound", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"]) {
-    if (ids.has(p)) return p;
-  }
-  const biggest = [...live].sort(
-    (a, b) => (b.context_window || 0) - (a.context_window || 0)
-  )[0];
-  return biggest?.id || "groq/compound";
-}
-
-/** Pick a model to auto-switch to after a failure on `current`. */
-export function nextFallback(
-  current: string,
-  live: ModelInfo[],
-  kind: ErrorKind
-): string | null {
-  const others = live.filter((m) => m.id !== current);
-  if (kind === "rate") {
-    const small = live.find((m) => /8b|mini|small|1b/.test(m.id) && m.id !== current);
-    if (small) return small.id;
-  }
-  if (kind === "size") {
-    const ctx = live.find((m) => m.id === current)?.context_window ?? 131072;
-    const larger = others
-      .filter((m) => (m.context_window || 0) > ctx)
-      .sort((a, b) => (b.context_window || 0) - (a.context_window || 0));
-    if (larger.length) return larger[0].id;
-  }
-  const prefs = ["groq/compound", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"];
-  for (const p of prefs) {
-    if (others.some((m) => m.id === p)) return p;
-  }
-  const biggest = [...others].sort(
-    (a, b) => (b.context_window || 0) - (a.context_window || 0)
-  )[0];
-  return biggest?.id || null;
+export function isVisionModel(id: string): boolean {
+  return /vision|llama-4/i.test(id);
 }
 
 export const uid = () =>
@@ -147,10 +144,10 @@ export function save(key: string, value: unknown) {
 }
 
 export const KEYS = {
-  chats: "chatgpt.chats.v1",
-  active: "chatgpt.active.v1",
-  settings: "chatgpt.settings.v1",
-  models: "chatgpt.models.v1",
+  chats: "chatgpt.chats.v2",
+  active: "chatgpt.active.v2",
+  settings: "chatgpt.settings.v2",
+  models: "chatgpt.models.v2",
 };
 
 export function timeAgo(ts: number): string {
@@ -170,7 +167,12 @@ export function fmtBytes(n: number): string {
 }
 
 export function shortModel(id: string): string {
+  if (id === "auto") return "Auto";
   return id.replace(/^(meta-llama|mistralai)\//, "");
+}
+
+export function estimateTokens(s: string): number {
+  return Math.max(1, Math.round(s.length / 4));
 }
 
 export function groupChats(list: Chat[]): { label: string; items: Chat[] }[] {
@@ -201,22 +203,75 @@ export function chatSystemPrompt(now = new Date()): string {
   return `You are ChatGPT, a large language model and helpful assistant. Be concise for simple questions, thorough when it helps. Format answers in Markdown (headings, lists, tables, and fenced code blocks with language tags). Today's date is ${now.toDateString()}.`;
 }
 
+/** Pushes the model hard toward trusting fresh results over training memory. */
+export function searchGuidance(now = new Date()): string {
+  return [
+    `The current date and time is ${now.toString()}.`,
+    "For anything about recent events, releases, versions, prices, scores, people, or anything the user frames as 'latest / newest / current / today / this week' — your training data is STALE. You MUST rely on the live web results provided, not on memory.",
+    "When live results name a model, product, version or fact that differs from what you remember, the live results are correct — use them and cite them.",
+    "Never invent or guess names of new models, versions or products. If the provided results do not contain the answer, say the live results don't cover it instead of guessing.",
+  ].join(" ");
+}
+
 export function liveSearchPrompt(sources: Source[]): string {
   const ctx = sources
     .map((s, i) => `[${i + 1}] ${s.title}\n${s.url}\n${(s.snippet || "").slice(0, 600)}`)
     .join("\n\n");
-  return `LIVE WEB SEARCH RESULTS — retrieved moments ago (${new Date().toLocaleString()}):\n\n${ctx}\n\nAnswer using these up-to-date results and cite sources inline with Markdown links.`;
+  return `LIVE WEB SEARCH RESULTS — retrieved moments ago (${new Date().toLocaleString()}):\n\n${ctx}\n\n${searchGuidance()}\nAnswer using these results and cite them inline as [1], [2]… with Markdown links.`;
 }
 
 export function buildSystemPrompt(): string {
   return [
-    "You are an expert full-stack engineer working inside a browser code sandbox (Replit-style). The user describes an app and you produce complete, runnable files.",
-    "RULES:",
-    "- Emit every file as a fenced code block whose info string is `language:path`, e.g. ```html:index.html or ```js:app.js or ```css:styles.css.",
-    "- Use only vanilla HTML/CSS/JS or CDN scripts — never npm imports, never a build step.",
-    "- Prefer ONE self-contained index.html (with <style> and <script> inline) unless splitting clearly helps. When splitting, reference files with relative paths from index.html.",
-    "- Always write full file contents — no placeholders, no 'rest of code here'.",
-    "- Make it polished: real styling, responsive layout, working interactions and feedback.",
-    "- Keep prose between code blocks to one short line.",
+    "You are an expert full-stack engineer inside a browser code sandbox. The user describes an app; you produce a complete, runnable multi-file project.",
+    "HARD RULES:",
+    "- Emit every file as a fenced code block whose info string is `language:path`, e.g. ```html:index.html, ```ts:src/app.ts, ```tsx:src/App.tsx, ```css:src/styles.css, ```svg:public/logo.svg.",
+    "- Do NOT explain code in prose. One short line before/after the code blocks is all — the files themselves are the deliverable.",
+    "PROJECT STRUCTURE (like a modern agent scaffold):",
+    "- index.html at the root is the entry point.",
+    "- Put styles and logic modules in src/ — use ES module import/export between files; relative imports resolve automatically.",
+    "- Put static assets (svg, images, fonts, json data) in public/ and reference them as `/name.ext` or `public/name.ext` — the sandbox serves them automatically.",
+    "- TypeScript is fully supported: .ts, .tsx and .jsx files are transpiled on the fly. For rich UIs use React via CDN — just write `import React from \"react\"` and `import { createRoot } from \"react-dom/client\"` in .tsx files; React 18 is wired up automatically. Otherwise plain vanilla JS modules are great too.",
+    "- Never use npm installs, bundlers, or build steps. Only browser-runnable code + CDN scripts.",
+    "- Write COMPLETE file contents — no placeholders, no omitted sections, no '// rest of code'.",
+    "- Make it polished: real typography, spacing, color, responsive layout, working interactions and visible feedback.",
   ].join("\n");
+}
+
+export function resolveModel(
+  settingModel: string,
+  models: ModelInfo[],
+  opts: { searchOn: boolean; hasImages: boolean }
+): string {
+  if (opts.hasImages) {
+    const vision = models
+      .filter((m) => isVisionModel(m.id))
+      .sort((a, b) => (b.context_window || 0) - (a.context_window || 0));
+    if (vision.length) return vision[0].id;
+    return VISION_FALLBACKS[0];
+  }
+  if (settingModel !== "auto") return settingModel;
+  const has = (id: string) => models.some((m) => m.id === id);
+  if (opts.searchOn) {
+    if (has("groq/compound")) return "groq/compound";
+    if (has("meta-llama/llama-3.3-70b-versatile")) return "meta-llama/llama-3.3-70b-versatile";
+    const byCtx = [...models].sort(
+      (a, b) => (b.context_window || 0) - (a.context_window || 0)
+    );
+    return byCtx[0]?.id || "groq/compound";
+  }
+  if (has("meta-llama/llama-3.3-70b-versatile")) return "meta-llama/llama-3.3-70b-versatile";
+  const byCtx = [...models]
+    .filter((m) => !isVisionModel(m.id))
+    .sort((a, b) => (b.context_window || 0) - (a.context_window || 0));
+  return byCtx[0]?.id || "groq/compound";
+}
+
+export function nextFallback(model: string, models: ModelInfo[]): string | null {
+  for (const cand of SIZE_FALLBACKS) {
+    if (cand !== model && models.some((m) => m.id === cand)) return cand;
+  }
+  const byCtx = [...models]
+    .filter((m) => m.id !== model && !isCompound(m.id))
+    .sort((a, b) => (b.context_window || 0) - (a.context_window || 0));
+  return byCtx[0]?.id ?? null;
 }
