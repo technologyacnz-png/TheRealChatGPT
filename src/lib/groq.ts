@@ -64,6 +64,7 @@ export interface StreamOpts {
   signal: AbortSignal;
   onDelta: (text: string) => void;
   onSources: (sources: Source[]) => void;
+  onReasoning?: (text: string) => void;
 }
 
 /** Recursively pull `search_results` out of any chunk shape Groq sends. */
@@ -142,9 +143,13 @@ export async function streamChat(opts: StreamOpts): Promise<void> {
       }
       const delta = (
         chunk as {
-          choices?: { delta?: { content?: string } }[];
+          choices?: {
+            delta?: { content?: string; reasoning?: string; reasoning_content?: string };
+          }[];
         }
       )?.choices?.[0]?.delta;
+      if (delta?.reasoning) opts.onReasoning?.(delta.reasoning);
+      else if (delta?.reasoning_content) opts.onReasoning?.(delta.reasoning_content);
       if (delta?.content) onDelta(delta.content);
       if (!sentSources) {
         const found: Source[] = [];

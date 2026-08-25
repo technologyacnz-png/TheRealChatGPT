@@ -48,6 +48,58 @@ export function parseCodeFiles(md: string): {
       pending = { path: normPath(hm[2]), lang: hm[1].toLowerCase(), partial: hm[3] };
     }
   }
+
+  // Safety net: if the model ignored the `lang:path` convention, rescue the
+  // plain fenced blocks and map them to sensible project files so the build
+  // still lands in the sandbox.
+  if (files.length === 0 && !pending) {
+    const plain = /```([A-Za-z0-9+#-]*)\n([\s\S]*?)```/g;
+    let pm: RegExpExecArray | null;
+    const taken = new Set<string>();
+    const push = (path: string, lang: string, body: string) => {
+      if (taken.has(path)) return;
+      taken.add(path);
+      files.push({ path, lang, content: body.replace(/\n$/, "") });
+    };
+    const jsBlocks: string[] = [];
+    const cssBlocks: string[] = [];
+    while ((pm = plain.exec(md))) {
+      const lang = pm[1].toLowerCase();
+      const body = pm[2];
+      if (lang === "html" || lang === "htm" || /^\s*(<!doctype|<html)/i.test(body)) {
+        push("index.html", "html", body);
+      } else if (lang === "css" || /^\s*[.#@][^{]*\{[^}]*\}/.test(body)) {
+        cssBlocks.push(body);
+      } else if (
+        lang === "js" ||
+        lang === "javascript" ||
+        /\b(const|let|var|function|import|document\.|addEventListener)\b/.test(body)
+      ) {
+        jsBlocks.push(body);
+      }
+    }
+    cssBlocks.forEach((b, i) =>
+      push(i === 0 ? "styles.css" : `styles-${i}.css`, "css", b)
+    );
+    jsBlocks.forEach((b, i) => push(i === 0 ? "app.js" : `app-${i}.js`, "javascript", b));
+
+    // If there's JS/CSS but no HTML, generate a shell so it runs.
+    if (files.length > 0 && !files.some((f) => f.path === "index.html")) {
+      const cssTags = files
+        .filter((f) => f.lang === "css")
+        .map((f) => `<link rel="stylesheet" href="${f.path}">`)
+        .join("\n");
+      const jsTags = files
+        .filter((f) => f.lang === "javascript")
+        .map((f) => `<script src="${f.path}"></script>`)
+        .join("\n");
+      files.push({
+        path: "index.html",
+        lang: "html",
+        content: `<!doctype html>\n<html>\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n${cssTags}\n</head>\n<body>\n<div id="app"></div>\n${jsTags}\n</body>\n</html>`,
+      });
+    }
+  }
   return { files, pending };
 }
 

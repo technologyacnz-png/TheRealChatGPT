@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Editor from "@monaco-editor/react";
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
@@ -15,7 +16,6 @@ import {
   Play,
   Plus,
   RefreshCw,
-  Terminal,
   Trash2,
   X,
   Zap,
@@ -43,14 +43,6 @@ interface Props {
   onSwitchVersion: (id: string) => void;
   toast: (text: string) => void;
 }
-
-const LEVEL_COLOR: Record<LogEntry["level"], string> = {
-  log: "text-ink-200",
-  info: "text-link",
-  warn: "text-warn",
-  error: "text-danger",
-  sys: "text-ink-400",
-};
 
 const LANG_DOT: Record<string, string> = {
   html: "text-[#e37933]",
@@ -156,7 +148,6 @@ export default function BuildIDE({
   const [tab, setTab] = useState<"code" | "preview">("code");
   const [activePath, setActivePath] = useState<string | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [consoleOpen, setConsoleOpen] = useState(true);
   const [autoRun, setAutoRun] = useState(true);
   const [srcDoc, setSrcDoc] = useState<string | null>(null);
   const [runCount, setRunCount] = useState(0);
@@ -262,12 +253,6 @@ export default function BuildIDE({
     window.addEventListener("message", onMsg);
     return () => window.removeEventListener("message", onMsg);
   }, [pushLog]);
-
-  useEffect(() => {
-    if (consoleRef.current) {
-      consoleRef.current.scrollTop = consoleRef.current.scrollHeight;
-    }
-  }, [logs, consoleOpen]);
 
   const run = useCallback(
     async (silent: boolean) => {
@@ -436,16 +421,27 @@ export default function BuildIDE({
           </span>
         )}
         <div className="flex-1" />
+        {(() => {
+          const errs = logs.filter((l) => l.level === "error").length;
+          return errs > 0 ? (
+            <span
+              title={`${errs} runtime error${errs === 1 ? "" : "s"} captured from the running app`}
+              className="flex items-center gap-1 rounded-full bg-danger/15 px-2 py-1 text-[11px] font-semibold text-danger"
+            >
+              <AlertTriangle size={11} /> {errs}
+            </span>
+          ) : null;
+        })()}
         <button
           onClick={() => setAutoRun((v) => !v)}
-          title="Re-run automatically after edits"
-          className={`flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
+          title={autoRun ? "Auto-run is on — re-bundles after edits" : "Auto-run is off"}
+          className={`rounded-full p-1.5 transition-colors ${
             autoRun
-              ? "bg-white/10 text-ink-100"
+              ? "bg-white/10 text-ok"
               : "text-ink-400 hover:bg-white/5 hover:text-ink-200"
           }`}
         >
-          <Zap size={11} className={autoRun ? "text-ok" : ""} /> Auto-run
+          <Zap size={13} />
         </button>
         {srcDoc && tab === "preview" && (
           <button
@@ -500,26 +496,6 @@ export default function BuildIDE({
           }`}
         >
           <Eye size={13} /> Preview
-        </button>
-        <div className="flex-1" />
-        <button
-          onClick={() => setConsoleOpen((v) => !v)}
-          className={`flex items-center gap-1.5 rounded-lg px-3 py-1 text-[13px] font-medium transition-colors ${
-            consoleOpen
-              ? "bg-ink-700 text-ink-100"
-              : "text-ink-400 hover:bg-white/5 hover:text-ink-200"
-          }`}
-        >
-          <Terminal size={13} /> Console
-          {logs.filter((l) => l.level === "error").length > 0 && (
-            <span className="rounded-full bg-danger px-1.5 text-[10px] font-bold text-white">
-              {logs.filter((l) => l.level === "error").length}
-            </span>
-          )}
-          <ChevronDown
-            size={12}
-            className={`transition-transform ${consoleOpen ? "" : "rotate-180"}`}
-          />
         </button>
       </div>
 
@@ -676,46 +652,6 @@ export default function BuildIDE({
         )}
       </div>
 
-      {/* console */}
-      {consoleOpen && (
-        <div className="anim-fade flex h-40 shrink-0 flex-col border-t border-white/10 bg-ink-950">
-          <div className="flex shrink-0 items-center justify-between border-b border-white/5 px-3 py-1">
-            <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-400">
-              Console
-            </span>
-            <div className="flex items-center gap-1">
-              <button
-                onClick={() => setLogs([])}
-                className="rounded px-2 py-0.5 text-[11px] text-ink-400 transition-colors hover:bg-white/5 hover:text-ink-100"
-              >
-                Clear
-              </button>
-              <button
-                onClick={() => setConsoleOpen(false)}
-                className="rounded p-1 text-ink-400 transition-colors hover:bg-white/5 hover:text-ink-100"
-              >
-                <X size={12} />
-              </button>
-            </div>
-          </div>
-          <div
-            ref={consoleRef}
-            className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-3 py-1.5 font-mono text-xs"
-          >
-            {logs.length === 0 && (
-              <p className="text-ink-500">
-                Console output from your app appears here when you run it.
-              </p>
-            )}
-            {logs.map((l, i) => (
-              <div key={i} className={`flex gap-2 ${LEVEL_COLOR[l.level]}`}>
-                <span className="shrink-0 text-ink-500">{l.t}</span>
-                <span className="whitespace-pre-wrap break-all">{l.text}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
     </div>
   );
 }

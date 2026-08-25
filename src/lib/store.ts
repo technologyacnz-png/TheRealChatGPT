@@ -17,6 +17,11 @@ export interface MsgMeta {
   tokens: number;
 }
 
+export interface StepItem {
+  label: string;
+  done: boolean;
+}
+
 export interface Msg {
   id: string;
   role: "user" | "assistant";
@@ -32,6 +37,12 @@ export interface Msg {
   suggestedModel?: string;
   stopped?: boolean;
   searched?: boolean;
+  /** Live agent checklist (build mode) */
+  steps?: StepItem[];
+  /** Reasoning trace streamed by thinking models */
+  thinking?: string;
+  /** Milliseconds spent before the first visible token */
+  thinkMs?: number;
 }
 
 export interface VFile {
@@ -77,23 +88,62 @@ export interface ModelInfo {
 export interface ModelOption extends ModelInfo {
   search?: boolean;
   blurb: string;
+  /** Approximate on-demand requests-per-day ceiling */
+  rpd?: number;
 }
 
-/** Compound systems always exist on Groq and carry native live web search. */
+/** Curated roster, balanced between daily quota (RPD) and reasoning depth. */
 export const PINNED_MODELS: ModelOption[] = [
   {
     id: "groq/compound",
     blurb: "Reasoning system · native live web search",
     search: true,
+    rpd: 1000,
     context_window: 131072,
   },
   {
     id: "groq/compound-mini",
     blurb: "Fast compound · native live web search",
     search: true,
+    rpd: 1000,
+    context_window: 131072,
+  },
+  {
+    id: "meta-llama/llama-3.3-70b-versatile",
+    blurb: "Balanced reasoning · highest daily quota",
+    rpd: 14400,
+    context_window: 131072,
+  },
+  {
+    id: "openai/gpt-oss-120b",
+    blurb: "Flagship open-weight · dense programming",
+    rpd: 1000,
+    context_window: 131072,
+  },
+  {
+    id: "qwen/qwen3-32b",
+    blurb: "Sharp coder · heavy-compute tier",
+    rpd: 1000,
+    context_window: 131072,
+  },
+  {
+    id: "meta-llama/llama-4-maverick-17b-128e-instruct",
+    blurb: "Vision · reads images and screenshots",
+    rpd: 1000,
+    context_window: 131072,
+  },
+  {
+    id: "meta-llama/llama-3.1-8b-instant",
+    blurb: "Fastest responses · highest quota",
+    rpd: 14400,
     context_window: 131072,
   },
 ];
+
+export function fmtRpd(n?: number): string {
+  if (!n) return "—";
+  return n >= 1000 ? `${(n / 1000).toLocaleString()}K req/day` : `${n} req/day`;
+}
 
 export const AUTO_MODEL: ModelOption = {
   id: "auto",
@@ -223,9 +273,10 @@ export function liveSearchPrompt(sources: Source[]): string {
 export function buildSystemPrompt(): string {
   return [
     "You are an expert full-stack engineer inside a browser code sandbox. The user describes an app; you produce a complete, runnable multi-file project.",
-    "HARD RULES:",
-    "- Emit every file as a fenced code block whose info string is `language:path`, e.g. ```html:index.html, ```ts:src/app.ts, ```tsx:src/App.tsx, ```css:src/styles.css, ```svg:public/logo.svg.",
-    "- Do NOT explain code in prose. One short line before/after the code blocks is all — the files themselves are the deliverable.",
+    "OUTPUT FORMAT — follow exactly, this is non-negotiable:",
+    "- Your reply consists of fenced code blocks and NOTHING else. Start with the very first file block immediately — no greetings, no plans, no announcements like 'I will now create…', no bullet lists, no closing summary.",
+    "- Every block's info string MUST be `language:path`, e.g. ```html:index.html, ```ts:src/app.ts, ```tsx:src/App.tsx, ```css:src/styles.css, ```svg:public/logo.svg.",
+    "- A planning step happens silently before you write — never narrate it.",
     "PROJECT STRUCTURE (like a modern agent scaffold):",
     "- index.html at the root is the entry point.",
     "- Put styles and logic modules in src/ — use ES module import/export between files; relative imports resolve automatically.",
@@ -237,10 +288,17 @@ export function buildSystemPrompt(): string {
   ].join("\n");
 }
 
+export const BUILD_PREFS = [
+  "openai/gpt-oss-120b",
+  "qwen/qwen3-32b",
+  "meta-llama/llama-3.3-70b-versatile",
+  "groq/compound",
+];
+
 export function resolveModel(
   settingModel: string,
   models: ModelInfo[],
-  opts: { searchOn: boolean; hasImages: boolean }
+  opts: { searchOn: boolean; hasImages: boolean; mode?: Mode }
 ): string {
   if (opts.hasImages) {
     const vision = models
@@ -251,15 +309,19 @@ export function resolveModel(
   }
   if (settingModel !== "auto") return settingModel;
   const has = (id: string) => models.some((m) => m.id === id);
+
+  // Build mode: prefer the dense-programming specialists, then the workhorse.
+  if (opts.mode === "build") {
+    for (const id of BUILD_PREFS) if (has(id)) return id;
+  }
+
   if (opts.searchOn) {
     if (has("groq/compound")) return "groq/compound";
-    if (has("meta-llama/llama-3.3-70b-versatile")) return "meta-llama/llama-3.3-70b-versatile";
-    const byCtx = [...models].sort(
-      (a, b) => (b.context_window || 0) - (a.context_window || 0)
-    );
-    return byCtx[0]?.id || "groq/compound";
+    if (has("meta-llama/llama-3.3-70b-versatile"))
+      return "meta-llama/llama-3.3-70b-versatile";
   }
-  if (has("meta-llama/llama-3.3-70b-versatile")) return "meta-llama/llama-3.3-70b-versatile";
+  if (has("meta-llama/llama-3.3-70b-versatile"))
+    return "meta-llama/llama-3.3-70b-versatile";
   const byCtx = [...models]
     .filter((m) => !isVisionModel(m.id))
     .sort((a, b) => (b.context_window || 0) - (a.context_window || 0));

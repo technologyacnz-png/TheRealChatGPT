@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Check, ChevronDown, Globe, RefreshCw, Sparkles, Zap } from "lucide-react";
-import { shortModel, timeAgo } from "../lib/store";
+import { fmtRpd, shortModel, timeAgo } from "../lib/store";
 import type { ModelOption } from "../lib/store";
 
 interface Props {
@@ -103,8 +103,16 @@ export default function ModelPicker({
                           </span>
                         )}
                       </div>
-                      <p className="mt-0.5 truncate text-xs text-ink-400">
-                        {m.blurb} · {ctxLabel(m.context_window)}
+                      <p className="mt-0.5 flex items-center gap-1.5 truncate text-xs text-ink-400">
+                        <span className="truncate">{m.blurb}</span>
+                        {m.rpd && (
+                          <span
+                            title="Approximate on-demand requests-per-day ceiling"
+                            className="shrink-0 rounded bg-ink-600/70 px-1.5 py-px font-mono text-[10px] text-ink-300"
+                          >
+                            {fmtRpd(m.rpd)}
+                          </span>
+                        )}
                       </p>
                     </div>
                     {active && <Check size={16} className="mt-1 shrink-0 text-ink-100" />}

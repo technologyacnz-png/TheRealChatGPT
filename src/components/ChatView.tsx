@@ -3,7 +3,9 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowRightLeft,
+  Brain,
   Check,
+  ChevronDown,
   Code2,
   Copy,
   Globe,
@@ -13,14 +15,12 @@ import {
   ThumbsUp,
 } from "lucide-react";
 import Markdown from "./Markdown";
-import { stripCodeFences } from "../lib/files";
 import { fmtBytes, shortModel } from "../lib/store";
-import type { Chat, Msg } from "../lib/store";
+import type { Chat, Msg, StepItem } from "../lib/store";
 
 interface Props {
   chat: Chat;
   streamingId: string | null;
-  pendingFile: string | null;
   onRegenerate: () => void;
   onAutoRetry: () => void;
   onOpenFile: (path: string) => void;
@@ -35,12 +35,157 @@ function hostOf(url: string): string {
   }
 }
 
+/* ---------------- Thinking panel ---------------- */
+
+function checkpointsFor(m: Msg, streaming: boolean): string[] {
+  if (m.thinking) {
+    return m.thinking
+      .split(/\n+/)
+      .map((l) => l.replace(/^[>\-*\s]+/, "").trim())
+      .filter((l) => l.length > 2)
+      .map((l) => (l.length > 150 ? l.slice(0, 150) + "…" : l));
+  }
+  if (streaming && !m.content && !m.error) {
+    const list = ["Reading your message"];
+    if (m.searched) list.push("Searching the live web");
+    list.push("Composing the answer");
+    return list;
+  }
+  return [];
+}
+
+function ThinkingPanel({ m, streaming }: { m: Msg; streaming: boolean }) {
+  const waiting = streaming && !m.content && !m.error;
+  const hasTrace = !!m.thinking;
+  const [open, setOpen] = useState(streaming);
+
+  useEffect(() => {
+    if (streaming) setOpen(true);
+    else setOpen(false);
+  }, [streaming]);
+
+  const points = checkpointsFor(m, streaming);
+  if (!waiting && !hasTrace) return null;
+  if (!streaming && !hasTrace && !(m.thinkMs && m.thinkMs > 500)) return null;
+
+  const secs = m.thinkMs ? (m.thinkMs / 1000).toFixed(1) : null;
+  const shown = points.slice(0, 7);
+  const extra = points.length - shown.length;
+
+  return (
+    <div className="mb-2">
+      <button
+        onClick={() => setOpen((v) => !v)}
+        className="group flex items-center gap-1.5 rounded-full px-1 py-0.5 text-left"
+      >
+        <Brain
+          size={14}
+          className={streaming ? "animate-pulse text-link" : "text-ink-400"}
+        />
+        <span
+          className={`text-[13px] font-medium ${
+            streaming ? "think-glow" : "text-ink-300 group-hover:text-ink-100"
+          }`}
+        >
+          {streaming ? "Thinking…" : `Thought for ${secs ? `${secs}s` : "a moment"}`}
+        </span>
+        <ChevronDown
+          size={13}
+          className={`text-ink-400 transition-transform duration-200 ${
+            open ? "rotate-180" : ""
+          }`}
+        />
+      </button>
+
+      {open && (
+        <div className="anim-fade relative mt-2 ml-[6px] border-l border-ink-600/70 pl-4">
+          <span className="think-line pointer-events-none absolute -left-px top-1 h-[calc(100%-8px)] w-px bg-gradient-to-b from-link/70 via-link/25 to-transparent" />
+          <div className="space-y-2 pb-1">
+            {shown.map((p, i) => {
+              const isLive = streaming && i === shown.length - 1;
+              const done = !streaming || i < shown.length - 1;
+              return (
+                <div key={i} className="flex items-start gap-2.5">
+                  <span
+                    className={`relative mt-[5px] h-[9px] w-[9px] shrink-0 rounded-full ${
+                      isLive
+                        ? "think-dot-live bg-link"
+                        : done
+                          ? "bg-ok"
+                          : "border border-ink-500 bg-ink-800"
+                    }`}
+                  />
+                  <span
+                    className={`font-mono text-xs leading-5 ${
+                      isLive ? "text-ink-100" : "text-ink-400"
+                    }`}
+                  >
+                    {p}
+                  </span>
+                </div>
+              );
+            })}
+            {extra > 0 && (
+              <span className="block pl-[18px] font-mono text-[11px] text-ink-500">
+                +{extra} more checkpoints
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------- Build checklist ---------------- */
+
+function StepCard({ steps, streaming }: { steps: StepItem[]; streaming: boolean }) {
+  const allDone = steps.every((s) => s.done);
+  return (
+    <div className="anim-rise mb-3 rounded-xl border border-white/8 bg-ink-750/80 px-4 py-3">
+      <div className="mb-2 flex items-center gap-2">
+        {streaming && !allDone ? (
+          <Loader2 size={14} className="spin-slow text-link" />
+        ) : (
+          <Code2 size={14} className="text-link" />
+        )}
+        <span className="text-[13px] font-semibold text-ink-100">
+          {streaming && !allDone ? "Building in the sandbox" : "Sandbox activity"}
+        </span>
+      </div>
+      <div className="space-y-1.5">
+        {steps.map((s, i) => (
+          <div key={i} className="flex items-center gap-2.5">
+            {s.done ? (
+              <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-ok/15">
+                <Check size={11} className="text-ok" />
+              </span>
+            ) : i === steps.findIndex((x) => !x.done) && streaming ? (
+              <Loader2 size={14} className="spin-slow shrink-0 text-link" />
+            ) : (
+              <span className="mx-[3px] h-2 w-2 shrink-0 rounded-full border border-ink-500" />
+            )}
+            <span
+              className={`truncate font-mono text-xs ${
+                s.done ? "text-ink-300" : "text-ink-100"
+              }`}
+            >
+              {s.label}
+            </span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- Message row ---------------- */
+
 function MessageRow({
   m,
   chat,
   isLast,
   streaming,
-  pendingFile,
   onRegenerate,
   onAutoRetry,
   onOpenFile,
@@ -50,7 +195,6 @@ function MessageRow({
   chat: Chat;
   isLast: boolean;
   streaming: boolean;
-  pendingFile: string | null;
   onRegenerate: () => void;
   onAutoRetry: () => void;
   onOpenFile: (path: string) => void;
@@ -61,23 +205,24 @@ function MessageRow({
 
   if (m.role === "user") {
     return (
-      <div className="anim-rise flex flex-col items-end gap-1.5">
+      <div className="anim-rise flex flex-col items-end gap-2">
         {m.images && m.images.length > 0 && (
-          <div className="flex flex-wrap justify-end gap-1.5">
+          <div className="flex flex-wrap justify-end gap-2">
             {m.images.map((img, i) => (
               <img
                 key={i}
                 src={img.url}
                 alt={img.name}
-                title={img.name}
-                className="max-h-48 max-w-[240px] rounded-2xl border border-white/10 object-cover"
+                className="max-h-44 rounded-2xl border border-white/10 object-contain"
               />
             ))}
           </div>
         )}
-        <div className="max-w-[75%] whitespace-pre-wrap rounded-3xl bg-ink-700 px-5 py-2.5 text-[15px] leading-7 text-ink-100">
-          {m.content || (m.images?.length ? "What do you see in this image?" : "")}
-        </div>
+        {m.content && (
+          <div className="max-w-[75%] whitespace-pre-wrap rounded-3xl bg-ink-700 px-5 py-2.5 text-[15px] leading-7 text-ink-100">
+            {m.content}
+          </div>
+        )}
       </div>
     );
   }
@@ -92,13 +237,24 @@ function MessageRow({
     }
   };
 
-  const isBuild = chat.mode === "build";
-  const shown = isBuild ? stripCodeFences(m.content) : m.content;
-  const showTyping = streaming && !shown && !m.error && !isBuild;
-  const showBuildProgress = streaming && isBuild && !m.error;
+  const waiting = streaming && !m.content && !m.error;
+  const steps: StepItem[] | null =
+    m.steps && m.steps.length
+      ? m.steps
+      : streaming && chat.mode === "build"
+        ? [{ label: "Reading your request", done: false }]
+        : null;
+  // In Build mode the code lives in the sandbox — never let raw code blocks
+  // render in the chat column (the activity feed + file chips cover it).
+  const buildStreaming = chat.mode === "build" && streaming;
+  const shownContent = buildStreaming ? "" : m.content;
 
   return (
     <div className="anim-rise group">
+      <ThinkingPanel m={m} streaming={streaming} />
+
+      {steps && <StepCard steps={steps} streaming={streaming} />}
+
       {m.searched && (
         <div className="mb-2">
           <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-ink-400">
@@ -133,15 +289,15 @@ function MessageRow({
         </div>
       )}
 
-      {m.error && !shown ? (
+      {m.error && !shownContent ? (
         <div className="anim-rise rounded-2xl border border-danger/30 bg-danger/10 px-4 py-3">
           <div className="flex items-center gap-2 text-sm font-medium text-danger">
             <AlertTriangle size={15} /> {m.error}
           </div>
           {m.errorKind === "size" && (
             <p className="mt-1 text-xs text-ink-300">
-              The request exceeded this model's limits — switching models usually
-              fixes it.
+              The request exceeded this model's limits — retrying with another model
+              usually fixes it.
             </p>
           )}
           <div className="mt-2.5 flex flex-wrap items-center gap-2">
@@ -164,79 +320,41 @@ function MessageRow({
         </div>
       ) : (
         <>
-          {showBuildProgress && (
-            <div className="mb-2 flex items-center gap-2.5 rounded-xl border border-white/10 bg-ink-750 px-3.5 py-2.5 text-[13px] text-ink-200">
-              <Loader2 size={14} className="spin-slow text-link" />
-              {pendingFile ? (
-                <span>
-                  Writing <span className="font-mono text-link">{pendingFile}</span> to
-                  the sandbox…
-                </span>
-              ) : (
-                <span>Building in the sandbox…</span>
-              )}
+          {shownContent ? (
+            <div className={streaming ? "cursor-blink" : ""}>
+              <Markdown content={shownContent} />
             </div>
-          )}
-
-          {showTyping ? (
+          ) : waiting && !steps ? (
             <div className="flex items-center gap-1.5 py-2">
               <span className="typing-dot" />
               <span className="typing-dot" />
               <span className="typing-dot" />
             </div>
-          ) : (
-            <div className={streaming && !isBuild ? "cursor-blink" : ""}>
-              {shown ? (
-                <Markdown content={shown} />
-              ) : (
-                !streaming &&
-                !m.error && (
-                  <p className="text-ink-400">
-                    {isBuild
-                      ? "Done — the files are in your sandbox."
-                      : ""}
-                  </p>
-                )
-              )}
+          ) : null}
+
+          {m.files && m.files.length > 0 && (
+            <div className="mt-3 flex flex-wrap gap-1.5">
+              {m.files.map((p) => (
+                <button
+                  key={p}
+                  onClick={() => onOpenFile(p)}
+                  className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-ink-750 px-2.5 py-1.5 font-mono text-xs text-ink-200 transition-colors hover:border-link/40 hover:bg-ink-700 hover:text-link"
+                >
+                  <Code2 size={12} className="text-link" />
+                  {p}
+                  {chat.files[p] && (
+                    <span className="text-ink-400">
+                      {fmtBytes(chat.files[p].content.length)}
+                    </span>
+                  )}
+                </button>
+              ))}
             </div>
           )}
 
-          {m.files && m.files.length > 0 && !streaming && (
-            <div className="mt-3">
-              <p className="mb-1.5 text-xs font-medium text-ink-400">
-                {m.files.length} file{m.files.length > 1 ? "s" : ""} written to sandbox
-              </p>
-              <div className="flex flex-wrap gap-1.5">
-                {m.files.map((p) => (
-                  <button
-                    key={p}
-                    onClick={() => onOpenFile(p)}
-                    className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-ink-750 px-2.5 py-1.5 font-mono text-xs text-ink-200 transition-colors hover:border-link/40 hover:bg-ink-700 hover:text-link"
-                  >
-                    <Code2 size={12} className="text-link" />
-                    {p}
-                    {chat.files[p] && (
-                      <span className="text-ink-400">
-                        {fmtBytes(chat.files[p].content.length)}
-                      </span>
-                    )}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {!streaming && shown && (
+          {!streaming && (m.content || m.files?.length) && (
             <>
-              {m.meta && (
-                <p className="mt-1.5 text-[11px] text-ink-500">
-                  {shortModel(m.meta.model)} · {m.meta.secs.toFixed(1)}s · ~
-                  {m.meta.tokens.toLocaleString()} tokens ·{" "}
-                  {Math.max(1, Math.round(m.meta.tokens / Math.max(0.1, m.meta.secs)))}{" "}
-                  tok/s
-                </p>
-              )}
-              <div className="mt-1 flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+              <div className="mt-1.5 flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
                 <button
                   onClick={copy}
                   title="Copy"
@@ -272,6 +390,17 @@ function MessageRow({
                   </button>
                 )}
               </div>
+              {m.meta && (
+                <div className="mt-1 flex items-center gap-1.5 font-mono text-[10px] text-ink-500">
+                  <span className="text-ink-400">{shortModel(m.meta.model)}</span>
+                  <span>·</span>
+                  <span>{m.meta.secs.toFixed(1)}s</span>
+                  <span>·</span>
+                  <span>~{m.meta.tokens} tokens</span>
+                  <span>·</span>
+                  <span>{Math.max(1, Math.round(m.meta.tokens / Math.max(0.1, m.meta.secs)))} tok/s</span>
+                </div>
+              )}
             </>
           )}
         </>
@@ -280,10 +409,11 @@ function MessageRow({
   );
 }
 
+/* ---------------- List ---------------- */
+
 export default function ChatView({
   chat,
   streamingId,
-  pendingFile,
   onRegenerate,
   onAutoRetry,
   onOpenFile,
@@ -298,7 +428,7 @@ export default function ChatView({
     if (stickRef.current && scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [chat.messages, pendingFile]);
+  }, [chat.messages]);
 
   const lastAssistantIdx = (() => {
     for (let i = chat.messages.length - 1; i >= 0; i--) {
@@ -325,7 +455,6 @@ export default function ChatView({
               chat={chat}
               isLast={i === lastAssistantIdx}
               streaming={streamingId === m.id}
-              pendingFile={pendingFile}
               onRegenerate={onRegenerate}
               onAutoRetry={onAutoRetry}
               onOpenFile={onOpenFile}

@@ -47,6 +47,7 @@ import type {
   Msg,
   Settings,
   Source,
+  StepItem,
   VFile,
   Version,
 } from "./lib/store";
@@ -208,6 +209,7 @@ export default function App() {
       const model = resolveModel(settings.model, models, {
         searchOn: searchOn && !hasImages,
         hasImages,
+        mode: chatMode,
       });
 
       const asstId = uid();
@@ -230,6 +232,24 @@ export default function App() {
       const written = new Set<string>();
       let parseTimer: ReturnType<typeof setTimeout> | null = null;
 
+      // reasoning trace + build checklist
+      let thinking = "";
+      let thinkTimer: ReturnType<typeof setTimeout> | null = null;
+      let firstTokenAt: number | null = null;
+      const steps: StepItem[] = [];
+      const setSteps = (next: StepItem[]) => {
+        const snap = next.map((s) => ({ ...s }));
+        patchMsg(chatId, asstId, (m) => ({ ...m, steps: snap }));
+      };
+      const markDone = (label: string) => {
+        const s = steps.find((x) => x.label === label && !x.done);
+        if (s) s.done = true;
+      };
+      if (chatMode === "build") {
+        steps.push({ label: "Reading your request", done: false });
+        patchMsg(chatId, asstId, (m) => ({ ...m, steps: steps.map((s) => ({ ...s })) }));
+      }
+
       const applyFiles = () => {
         const { files: parsed, pending } = parseCodeFiles(content);
         setPendingFilePath(pending ? pending.path : null);
@@ -242,6 +262,18 @@ export default function App() {
             updatedAt: Date.now(),
           };
           written.add(f.path);
+          markDone(`Writing ${f.path}`);
+        }
+        // advance the live checklist
+        if (chatMode === "build") {
+          if (pending) {
+            const label = `Writing ${pending.path}`;
+            if (!steps.some((s) => s.label === label)) {
+              for (const s of steps) if (!s.done) s.done = true;
+              steps.push({ label, done: false });
+            }
+          }
+          setSteps(steps);
         }
         if (Object.keys(updates).length) {
           patchChat(chatId, (c) => ({
@@ -294,6 +326,16 @@ export default function App() {
           messages: [...sys, ...history],
           signal: abort.signal,
           onDelta: (t) => {
+            if (firstTokenAt === null) {
+              firstTokenAt = performance.now();
+              if (chatMode === "build") {
+                markDone("Reading your request");
+                if (!steps.some((s) => s.label === "Planning project structure")) {
+                  steps.push({ label: "Planning project structure", done: false });
+                }
+                setSteps(steps);
+              }
+            }
             content += t;
             const snap = content;
             patchMsg(chatId, asstId, (m) => ({ ...m, content: snap }));
@@ -304,13 +346,32 @@ export default function App() {
               }, 160);
             }
           },
+          onReasoning: (t) => {
+            thinking += t;
+            if (!thinkTimer) {
+              thinkTimer = setTimeout(() => {
+                thinkTimer = null;
+                const snap = thinking;
+                patchMsg(chatId, asstId, (m) => ({ ...m, thinking: snap }));
+              }, 120);
+            }
+          },
           onSources: (s) => {
             sources = s;
             searched = true;
           },
         });
 
-        if (chatMode === "build") applyFiles();
+        if (chatMode === "build") {
+          applyFiles();
+          for (const s of steps) s.done = true;
+          steps.push({
+            label: written.size
+              ? `Build complete · ${written.size} file${written.size === 1 ? "" : "s"} in sandbox`
+              : "Finished",
+            done: true,
+          });
+        }
 
         const secs = (performance.now() - t0) / 1000;
         const display =
@@ -329,6 +390,9 @@ export default function App() {
           model,
           meta: { model, secs, tokens: estimateTokens(content) },
           files: written.size ? [...written] : undefined,
+          thinking: thinking || undefined,
+          thinkMs: firstTokenAt !== null ? Math.round(firstTokenAt - t0) : undefined,
+          steps: chatMode === "build" ? steps.map((s) => ({ ...s })) : undefined,
         }));
 
         // snapshot a new version in build mode
@@ -395,6 +459,7 @@ export default function App() {
         }
       } finally {
         if (parseTimer) clearTimeout(parseTimer);
+        if (thinkTimer) clearTimeout(thinkTimer);
         setPendingFilePath(null);
         setStreamingId(null);
         abortRef.current = null;
@@ -821,7 +886,6 @@ export default function App() {
                 <ChatView
                   chat={active}
                   streamingId={streamingId}
-                  pendingFile={pendingFilePath}
                   onRegenerate={regenerate}
                   onAutoRetry={autoRetry}
                   onOpenFile={(p) => setFocusFile({ path: p, n: Date.now() })}
